@@ -272,9 +272,11 @@ def fetch_geo(ip):
         connection = obj.get('connection') or {}
         if not isinstance(connection, dict):
             connection = {}
+        raw_asn = connection.get('asn')
+        asn_digits = re.sub(r'[^0-9]', '', str(raw_asn)) if raw_asn is not None else ''
         item = {'location': location or '未知',
                 'isp': clean(connection.get('isp') or connection.get('org') or '未知'),
-                'asn': clean(connection.get('asn') or '未知', 40)}
+                'asn': asn_digits or '未知'}
         try:
             CACHE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
             os.chmod(CACHE_DIR, 0o700)
@@ -365,23 +367,47 @@ def notify(user, source, test=False):
             status = '🟠 SSH 登录 · 未设置白名单'
         else:
             status = '🔴 SSH 登录 · 来源待核实'
-        lines = ['### '+machine_heading(name), '**'+status+'**',
-                 '**账号**　'+safe(clean(user))+'  \n**来源 IP**　'+safe(clean(source))]
-        if not test:
-            if trusted:
-                lines.append('**白名单**　'+safe(label or '已匹配'))
-            elif entries:
+        lines = [
+            '### '+machine_heading(name),
+            '**'+status+'**',
+        ]
+        if not test and not trusted:
+            if entries:
                 lines.append('> '+verdict)
             else:
                 lines.append('> 尚未添加常用 IP，无法判断是否为常用来源。')
+        lines.extend([
+            '---',
+            '**登录账号**　'+safe(clean(user)),
+            '**来源 IP**　'+safe(clean(source)),
+        ])
+        if test:
+            lines.append('**ASN**　AS64500 · 示例运营商')
+            lines.append('**归属地**　示例地区（非真实登录）')
+        else:
+            if trusted:
+                lines.append('**白名单**　✅ '+safe(label or '已匹配'))
             if geo:
-                detail = [safe(clean(geo.get(k),120)) for k in ('location','isp')
-                          if geo.get(k) and geo[k]!='未知']
-                asn = clean(geo.get('asn') or '')
-                if asn.isdigit(): detail.append('AS'+asn)
-                if detail: lines.append(' · '.join(detail))
-        lines.append('🕒 '+now+' 北京时间')
-        lines.append(keyword)
+                asn_raw = re.sub(r'[^0-9]', '', clean(geo.get('asn') or ''))
+                isp = safe(clean(geo.get('isp'), 120)) if geo.get('isp') and geo['isp'] not in ('未知', '不适用') else ''
+                asn_parts = []
+                if asn_raw:
+                    asn_parts.append('AS'+asn_raw)
+                if isp:
+                    asn_parts.append(isp)
+                if asn_parts:
+                    lines.append('**ASN**　'+' · '.join(asn_parts))
+                elif geo.get('location') == '查询失败或不可用':
+                    lines.append('**ASN**　暂不可用')
+                loc = safe(clean(geo.get('location'), 120)) if geo.get('location') and geo['location'] not in ('未知', '查询失败或不可用', '无法识别来源') else ''
+                if loc:
+                    lines.append('**归属地**　'+loc.replace(' / ', ' · '))
+            elif cfg.get('geo_enabled', True) and ip and ip.is_global and not ip.is_multicast:
+                lines.append('**ASN**　暂不可用')
+        lines.extend([
+            '---',
+            '🕒 '+now+' 北京时间 · '+keyword,
+        ])
         send_to_dingtalk(cfg, '\n\n'.join(lines), status+' | '+name)
         return log(True, f'通知成功 server={name} user={clean(user)} src={clean(source)} trust={trusted}', test)
     except (OSError, ValueError, KeyError, TypeError, urllib.error.URLError, TimeoutError) as exc:
