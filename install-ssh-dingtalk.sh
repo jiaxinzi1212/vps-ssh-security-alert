@@ -38,9 +38,8 @@ RECONFIGURE=false
 if [[ "${1:-}" == '--reconfigure' || ! -s "$CONFIG" ]]; then
   RECONFIGURE=true
 else
-  echo "发现已有配置：$CONFIG"
-  read -r -p '保留原 Webhook、密钥及 IP 白名单？[Y/n] ' answer </dev/tty
-  if [[ "${answer:-Y}" =~ ^[Nn]$ ]]; then RECONFIGURE=true; fi
+  echo "沿用已有 Webhook、密钥、白名单及归属地设置。需要修改请使用 --reconfigure。"
+
 fi
 
 if $RECONFIGURE; then
@@ -54,7 +53,11 @@ if $RECONFIGURE; then
   read -r -p "服务器显示名称 [$(hostname -s)]：" SERVER </dev/tty
   KEYWORD="${KEYWORD:-服务器登录}"
   SERVER="${SERVER:-$(hostname -s)}"
-  export WEBHOOK SECRET KEYWORD SERVER
+  GEO=no
+  if [[ ! -s "$CONFIG" ]]; then
+    read -r -p '将登录来源公网 IP 发给 ipwho.is 查询归属地？[y/N] ' GEO </dev/tty
+  fi
+  export WEBHOOK SECRET KEYWORD SERVER GEO
   python3 - <<'PY'
 import json, os, tempfile, urllib.parse
 from pathlib import Path
@@ -102,7 +105,7 @@ cfg = {'webhook': webhook,
        'keyword': normalize_input('自定义关键词', os.environ['KEYWORD']),
        'server': normalize_input('服务器名称', os.environ['SERVER']),
        'trusted_ips': old.get('trusted_ips', []),
-       'geo_enabled': old.get('geo_enabled', True)}
+       'geo_enabled': old.get('geo_enabled', True) if old else os.environ['GEO'].lower() in ('y','yes')}
 fd, path = tempfile.mkstemp(prefix='.ssh-login-dingtalk.', dir=str(p.parent))
 try:
     with os.fdopen(fd, 'w', encoding='utf-8') as fp:
@@ -132,7 +135,9 @@ for item in "$SENDER" "$HOOK"; do
   if [ -f "$item" ]; then cp -a "$item" "$BACKUP_DIR/$(basename "$item").$STAMP"; fi
 done
 
-cat > "$SENDER" <<'PYTHON'
+stage=$(mktemp -d /usr/local/sbin/.ssh-notify-XXXXXXXX)
+trap 'rm -rf "$stage"' EXIT
+cat > "$stage/sender" <<'PYTHON'
 #!/usr/bin/env python3
 """SSH login to DingTalk with trusted IP classification and optional GeoIP.
 
@@ -228,7 +233,7 @@ def classify(source, entries):
                 return ip, '✅ 常用 IP（可信白名单）', clean(label, 40)
         except (ValueError, KeyError, TypeError):
             continue
-    if ip.is_global:
+    if ip.is_global and not ip.is_multicast:
         return ip, '🚨 陌生公网 IP（不在白名单，需核实）', None
     return ip, '⚠️ 非公网来源（不在白名单，需核实）', None
 
@@ -288,7 +293,36 @@ def fetch_geo(ip):
         return empty
 
 
-def send_to_dingtalk(cfg, body):
+def safe(value):
+    return str(value).translate(str.maketrans('[]()<>*_!`#@~\\','［］（）＜＞＊＿！｀＃＠～＼'))
+
+
+def machine_heading(raw):
+    name=clean(raw,80)
+    if re.match(r'^[🇦-🇿]{2}',name): return safe(name)
+    aliases={
+        '🇨🇳':'中国 中國 香港 中国香港 澳门 澳門 北京 上海 广州 深圳 杭州 台湾 臺灣 CN HK HKG MO TW China',
+        '🇺🇸':'美国 美國 美西 美东 洛杉矶 圣何塞 西雅图 纽约 达拉斯 芝加哥 US USA LAX SJC',
+        '🇸🇬':'新加坡 狮城 SG SIN Singapore','🇯🇵':'日本 东京 東京 大阪 JP JPN Japan',
+        '🇰🇷':'韩国 韓國 首尔 KR Korea','🇬🇧':'英国 伦敦 UK GB London',
+        '🇩🇪':'德国 法兰克福 DE Germany','🇫🇷':'法国 巴黎 FR France',
+        '🇳🇱':'荷兰 阿姆斯特丹 NL','🇨🇦':'加拿大 温哥华 多伦多 CA Canada',
+        '🇦🇺':'澳大利亚 澳洲 悉尼 AU Australia','🇷🇺':'俄罗斯 莫斯科 RU Russia',
+        '🇮🇳':'印度 孟买 IN India','🇮🇩':'印度尼西亚 印尼 雅加达 ID',
+        '🇲🇾':'马来西亚 马来 吉隆坡 MY','🇹🇭':'泰国 曼谷 TH',
+        '🇻🇳':'越南 VN','🇵🇭':'菲律宾 PH','🇹🇷':'土耳其 TR','🇧🇷':'巴西 BR',
+        '🇦🇪':'阿联酋 迪拜 AE','🇨🇭':'瑞士 CH','🇫🇮':'芬兰 FI','🇸🇪':'瑞典 SE'}
+    prefix=re.sub(r'^[【\[（(\s]+','',name)
+    if re.match(r'hong[ -]?kong(?![a-z])',prefix,re.I): return '🇨🇳 '+safe(name)
+    choices=[(word,icon) for icon,words in aliases.items() for word in words.split()]
+    for word,icon in sorted(choices,key=lambda pair:-len(pair[0])):
+        if not prefix.lower().startswith(word.lower()): continue
+        if re.match('[a-zA-Z]',word) and re.match('[a-zA-Z]',prefix[len(word):]): continue
+        return icon+' '+safe(name)
+    return '🖥 '+safe(name)
+
+
+def send_to_dingtalk(cfg, body, title):
     url = cfg['webhook']
     secret = cfg.get('secret', '').strip()
     if secret:
@@ -296,13 +330,14 @@ def send_to_dingtalk(cfg, body):
         msg = f'{timestamp}\n{secret}'.encode('utf-8')
         sign = base64.b64encode(hmac.new(secret.encode('utf-8'), msg, hashlib.sha256).digest()).decode('ascii')
         url += ('&' if '?' in url else '?') + urllib.parse.urlencode({'timestamp': timestamp, 'sign': sign})
-    payload = json.dumps({'msgtype': 'text', 'text': {'content': body}}, ensure_ascii=False).encode('utf-8')
+    payload = json.dumps({'msgtype':'markdown','markdown':{'title':title,'text':body}}, ensure_ascii=False).encode('utf-8')
     req = urllib.request.Request(url, data=payload,
             headers={'Content-Type':'application/json; charset=utf-8'}, method='POST')
     with direct_opener().open(req, timeout=6) as resp:
         data = json.loads(resp.read(4096).decode('utf-8'))
+    if not isinstance(data,dict): raise ValueError('Invalid response')
     if str(data.get('errcode')) != '0':
-        raise ValueError('DingTalk errcode=' + clean(data.get('errcode'), 20) + ' ' + clean(data.get('errmsg'), 80))
+        raise ValueError('DingTalk errcode=' + clean(data.get('errcode'), 20))
 
 
 def notify(user, source, test=False):
@@ -313,24 +348,42 @@ def notify(user, source, test=False):
         entries = cfg.get('trusted_ips', [])
         if not isinstance(entries, list): entries = []
         ip, verdict, label = classify(source, entries)
-        geo = fetch_geo(ip) if cfg.get('geo_enabled', True) and not test else {
-            'location': '未查询（测试或配置关闭）', 'isp': '未查询', 'asn': '未查询'}
+        geo = None
+        if cfg.get('geo_enabled', True) and not test and ip and ip.is_global and not ip.is_multicast:
+            try:
+                geo = fetch_geo(ip)
+            except Exception:
+                # Optional enrichment must never prevent the login alert.
+                geo = None
         now = datetime.now(BEIJING).strftime('%Y-%m-%d %H:%M:%S')
+        trusted = label is not None
         if test:
-            verdict = '🧪 测试消息（不代表真实 SSH 登录）'
-        body = (f'【{keyword}】{"🧪 安装测试" if test else "🔐 SSH 登录成功"}\n'
-                f'🖥 服务器：{name}\n'
-                f'👤 登录账户：{clean(user)}\n'
-                f'🌐 来源 IP：{clean(source)}\n'
-                f'🧭 归属地：{clean(geo["location"], 180)}\n'
-                f'🏢 运营商：{clean(geo["isp"])}\n'
-                f'🔢 ASN：{clean(geo["asn"])}\n'
-                f'🛡 来源判断：{verdict}\n'
-                + (f'🏷 白名单备注：{label}\n' if label else '')
-                + (('💡 提示：尚未设置常用 IP，请先添加白名单。\n') if not entries and not test else '')
-                + f'🕒 登录时间：{now}（北京时间）')
-        send_to_dingtalk(cfg, body)
-        return log(True, f'通知成功 server={name} user={clean(user)} src={clean(source)} trust={bool(label)}', test)
+            status = '🧪 安装测试 · 非真实登录'
+        elif trusted:
+            status = '🟢 SSH 登录 · 常用 IP'
+        elif not entries:
+            status = '🟠 SSH 登录 · 未设置白名单'
+        else:
+            status = '🔴 SSH 登录 · 来源待核实'
+        lines = ['### '+machine_heading(name), '**'+status+'**',
+                 '**账号**　'+safe(clean(user))+'  \n**来源 IP**　'+safe(clean(source))]
+        if not test:
+            if trusted:
+                lines.append('**白名单**　'+safe(label or '已匹配'))
+            elif entries:
+                lines.append('> '+verdict)
+            else:
+                lines.append('> 尚未添加常用 IP，无法判断是否为常用来源。')
+            if geo:
+                detail = [safe(clean(geo.get(k),120)) for k in ('location','isp')
+                          if geo.get(k) and geo[k]!='未知']
+                asn = clean(geo.get('asn') or '')
+                if asn.isdigit(): detail.append('AS'+asn)
+                if detail: lines.append(' · '.join(detail))
+        lines.append('🕒 '+now+' 北京时间')
+        lines.append(keyword)
+        send_to_dingtalk(cfg, '\n\n'.join(lines), status+' | '+name)
+        return log(True, f'通知成功 server={name} user={clean(user)} src={clean(source)} trust={trusted}', test)
     except (OSError, ValueError, KeyError, TypeError, urllib.error.URLError, TimeoutError) as exc:
         # Do not log sensitive signed URLs or webhook, even on HTTPError.
         if isinstance(exc, urllib.error.HTTPError):
@@ -419,18 +472,21 @@ if __name__ == '__main__':
     sys.exit(main())
 PYTHON
 
-cat > "$HOOK" <<'SH'
+cat > "$stage/hook" <<'SH'
 #!/bin/sh
 # pam_exec calls this as root at SSH session open; never block the SSH login.
 [ "${PAM_TYPE:-}" = 'open_session' ] || exit 0
 [ "${PAM_SERVICE:-}" = 'sshd' ] || exit 0
-/usr/bin/nohup /usr/bin/python3 /usr/local/sbin/ssh-login-dingtalk.py \
+/usr/bin/nohup /usr/bin/python3 -I /usr/local/sbin/ssh-login-dingtalk.py \
   notify --user "${PAM_USER:-未知}" --ip "${PAM_RHOST:-未知}" \
   </dev/null >/dev/null 2>&1 &
 exit 0
 SH
-chmod 0755 "$SENDER" "$HOOK"
-python3 -m py_compile "$SENDER"
+python3 -I -m py_compile "$stage/sender"
+sh -n "$stage/hook"
+chmod 0755 "$stage/sender" "$stage/hook"
+mv -fT "$stage/sender" "$SENDER"
+mv -fT "$stage/hook" "$HOOK"
 
 if ! grep -Fxq "$PAM_RULE" "$PAM"; then
   cp -a "$PAM" "$BACKUP_DIR/sshd.before-install.$STAMP"
@@ -440,6 +496,7 @@ else
   echo 'SSH PAM 钩子已存在：本次只更新通知脚本，没有重复插入。'
 fi
 
+if $RECONFIGURE; then
 printf '\n=== 初始可信 IP 白名单（可留空） ===\n'
 read -r -p '添加一个常用 IP/CIDR（留空跳过）：' INITIAL_IP </dev/tty
 if [ -n "${INITIAL_IP// /}" ]; then
@@ -447,6 +504,7 @@ if [ -n "${INITIAL_IP// /}" ]; then
   python3 "$SENDER" trust add "$INITIAL_IP" "${INITIAL_LABEL:-常用网络}" || echo 'IP 格式有误，请之后通过 trust add 重试。'
 fi
 
+fi
 printf '\n=== 安装完成：测试钉钉通知 ===\n'
 if ! python3 "$SENDER" test; then
   echo '测试通知未成功，请检查 Webhook、加签或网络；SSH 登录不受影响。'
