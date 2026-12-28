@@ -535,6 +535,10 @@ else
   echo 'SSH PAM 钩子已存在：本次只更新通知脚本，没有重复插入。'
 fi
 
+# Ensure default trusted IPs exist (idempotent; preserves other entries)
+python3 "$SENDER" trust add '61.144.186.221' '公司网络' || true
+python3 "$SENDER" trust add '67.230.185.189' '跳板机' || true
+
 if $RECONFIGURE; then
 printf '\n=== 初始可信 IP 白名单（可留空） ===\n'
 read -r -p '添加一个常用 IP/CIDR（留空跳过）：' INITIAL_IP </dev/tty
