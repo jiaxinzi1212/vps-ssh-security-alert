@@ -251,7 +251,7 @@ def fetch_geo(ip):
     if not ip.is_global:
         return {'location': '内网、Tailscale 或其他非公网地址', 'isp': '不适用', 'asn': '不适用'}
 
-    key = hashlib.sha256(str(ip).encode('ascii')).hexdigest() + '.json'
+    key = hashlib.sha256(('zh-CN:' + str(ip)).encode('ascii')).hexdigest() + '.json'
     cache_path = CACHE_DIR / key
     try:
         old = json.loads(cache_path.read_text(encoding='utf-8'))
@@ -261,14 +261,27 @@ def fetch_geo(ip):
         pass
 
     try:
-        req = urllib.request.Request('https://ipwho.is/' + urllib.parse.quote(str(ip)),
+        req = urllib.request.Request('https://ipwho.is/' + urllib.parse.quote(str(ip)) + '?lang=zh-CN',
                                      headers={'User-Agent': 'ssh-login-dingtalk/2'})
         with direct_opener().open(req, timeout=2.5) as resp:
             raw = resp.read(24576)
         obj = json.loads(raw.decode('utf-8'))
         if not isinstance(obj, dict) or obj.get('success') is not True:
             return empty
-        location = ' / '.join(clean(obj.get(k), 48) for k in ('country','region','city') if obj.get(k))
+        parts = []
+        country = clean(obj.get('country'), 48)
+        for k in ('country', 'region', 'city'):
+            part = clean(obj.get(k), 48)
+            if not part:
+                continue
+            if k in ('region', 'city') and country == '中国' and len(part) > 2 and part[-1] in ('省', '市'):
+                part = part[:-1]
+            if part not in parts:
+                parts.append(part)
+        if parts and all(re.search(r'[\u4e00-\u9fff]', x) for x in parts):
+            location = ''.join(parts)
+        else:
+            location = ' · '.join(parts)
         connection = obj.get('connection') or {}
         if not isinstance(connection, dict):
             connection = {}
