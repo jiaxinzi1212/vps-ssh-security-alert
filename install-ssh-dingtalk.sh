@@ -355,7 +355,8 @@ def send_to_dingtalk(cfg, body, title):
         raise ValueError('DingTalk errcode=' + clean(data.get('errcode'), 20))
 
 
-def notify(user, source, test=False):
+def notify(user, source, test=False, verbose=None):
+    is_verbose = test if verbose is None else verbose
     try:
         cfg = load_config()
         keyword = clean(cfg.get('keyword', '服务器登录'), 80)
@@ -422,7 +423,7 @@ def notify(user, source, test=False):
             '🕒 '+now+' 北京时间 · '+keyword,
         ])
         send_to_dingtalk(cfg, '\n\n'.join(lines), status+' | '+name)
-        return log(True, f'通知成功 server={name} user={clean(user)} src={clean(source)} trust={trusted}', test)
+        return log(True, f'通知成功 server={name} user={clean(user)} src={clean(source)} trust={trusted}', is_verbose)
     except (OSError, ValueError, KeyError, TypeError, urllib.error.URLError, TimeoutError) as exc:
         # Do not log sensitive signed URLs or webhook, even on HTTPError.
         if isinstance(exc, urllib.error.HTTPError):
@@ -431,7 +432,7 @@ def notify(user, source, test=False):
             desc = str(exc)
         else:
             desc = type(exc).__name__
-        return log(False, '发送失败：' + desc, test)
+        return log(False, '发送失败：' + desc, is_verbose)
 
 
 def trust(args):
@@ -478,6 +479,7 @@ def main():
     alert = sub.add_parser('notify', help='PAM 登录事件发送，通常无需手工调用')
     alert.add_argument('--user', required=True)
     alert.add_argument('--ip', required=True)
+    alert.add_argument('--verbose', action='store_true', help='将发送结果输出到终端')
     sub.add_parser('test', help='发送一条测试钉钉消息')
     geo = sub.add_parser('geo', help='控制是否向第三方查询公网 IP 归属地')
     geo.add_argument('state', choices=('on', 'off'))
@@ -489,7 +491,7 @@ def main():
     if args.command == 'test':
         return notify('测试账号', '198.51.100.10', True)
     if args.command == 'notify':
-        return notify(args.user, args.ip)
+        return notify(args.user, args.ip, False, args.verbose)
     if args.command == 'geo':
         if os.geteuid() != 0:
             p.error('geo on/off 需要 sudo/root 权限')
@@ -548,9 +550,18 @@ if [ -n "${INITIAL_IP// /}" ]; then
 fi
 
 fi
-printf '\n=== 安装完成：测试钉钉通知 ===\n'
-if ! python3 "$SENDER" test; then
-  echo '测试通知未成功，请检查 Webhook、加签或网络；SSH 登录不受影响。'
+CURRENT_IP="$(awk '{print $1}' <<< "${SSH_CONNECTION:-${SSH_CLIENT:-}}")"
+CURRENT_USER="${SUDO_USER:-$(id -un)}"
+if [ -n "$CURRENT_IP" ]; then
+  printf '\n=== 安装完成：推送当前 SSH 登录真实情况 ===\n'
+  if ! python3 "$SENDER" notify --verbose --user "$CURRENT_USER" --ip "$CURRENT_IP"; then
+    echo '真实登录通知未成功，请检查 Webhook、加签或网络；SSH 登录不受影响。'
+  fi
+else
+  printf '\n=== 安装完成：未检测到 SSH 会话来源，改发测试钉钉通知 ===\n'
+  if ! python3 "$SENDER" test; then
+    echo '测试通知未成功，请检查 Webhook、加签或网络；SSH 登录不受影响。'
+  fi
 fi
 cat <<'MSG'
 
